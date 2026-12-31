@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+      - name: Smoke test the CLI
+        run: |
+          python -m quarry --version
+          python -m quarry -c "SELECT 1 + 1 AS two"
+      - name: Run the demo script
+        run: python -m quarry -f examples/demo.sql --format table > /dev/null
+      - name: Import the sample CSV
+        run: |
+          python -m quarry demo.db --import examples/employees.csv --table employees
+          python -m quarry demo.db -c "SELECT dept_id, COUNT(*) AS n FROM employees GROUP BY dept_id ORDER BY dept_id" --format csv

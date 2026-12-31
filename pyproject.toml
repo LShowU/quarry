@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quarry"
+version = "0.1.0"
+description = "A SQL database engine written from scratch in pure Python: hand-written SQL parser, binder, query optimizer, volcano executor, page storage, on-disk B+ tree indexes, WAL and transactions."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "LShowU" }]
+keywords = ["sql", "database", "database-engine", "query-optimizer", "storage-engine", "btree", "wal", "transactions", "cli"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Database",
+    "Topic :: Database :: Database Engines/Servers",
+    "Topic :: Education",
+]
+
+[project.scripts]
+quarry = "quarry.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["quarry*"]
