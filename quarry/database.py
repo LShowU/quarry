@@ -20,6 +20,7 @@ from .parser import parse_script, parse_sql
 from .planner import Binder, Scope, ScopeCol, explain_plan, optimize, to_physical
 from .storage.btree import BTree
 from .storage.heap import HeapFile, pack_rid
+from .storage.keytree import KeyTree
 from .storage.pager import (
     CATALOG_PAGE,
     Pager,
@@ -29,7 +30,7 @@ from .storage.pager import (
 )
 from .storage.txn import Transaction
 from .storage.wal import recover_wal, wal_path_for
-from .values import coerce, decode_row, encode_row, normalise_type
+from .values import coerce, decode_row, encode_key, encode_row, normalise_type
 
 
 @dataclass
@@ -162,9 +163,9 @@ class Database:
         except Exception:
             if explicit:
                 txn.restore(snapshot)
-                self.catalog = Catalog.from_json(catalog_snapshot)
             else:
                 txn.rollback()
+            self.catalog = Catalog.from_json(catalog_snapshot)
             raise
         finally:
             self._store = None
@@ -271,11 +272,11 @@ class Database:
         for col in columns:
             if col.primary_key:
                 btree = BTree.create(txn)
-                table.indexes[f"{table.name}_pk"] = IndexDef(f"{table.name}_pk", col.name, True, btree.root_page)
+                table.indexes[f"{table.name}_pk"] = IndexDef(f"{table.name}_pk", [col.name], True, btree.root_page)
             elif col.unique:
                 iname = f"{table.name}_{col.name}_key"
                 btree = BTree.create(txn)
-                table.indexes[iname] = IndexDef(iname, col.name, True, btree.root_page)
+                table.indexes[iname] = IndexDef(iname, [col.name], True, btree.root_page)
         self._sync_catalog(txn)
         return Result(kind="ddl", message=f"CREATE TABLE {stmt.name}")
 
@@ -290,29 +291,44 @@ class Database:
 
     def _create_index(self, stmt: ast.CreateIndex, txn: Transaction) -> Result:
         table = self.catalog.table(stmt.table)
-        ci = table.column_index(stmt.column)
-        if ci is None:
-            raise BinderError(f"no such column: {stmt.table}.{stmt.column}")
-        col = table.columns[ci]
-        if col.type != "INT":
-            raise BinderError("indexes can only be built on INT columns")
+        columns = list(stmt.columns)
+        if not columns:
+            raise BinderError("an index needs at least one column")
+        if len(set(columns)) != len(columns):
+            raise BinderError(f"duplicate column in index {stmt.name}")
+        for cname in columns:
+            if table.column_index(cname) is None:
+                raise BinderError(f"no such column: {stmt.table}.{cname}")
         if stmt.name in self.catalog.index_names():
             raise BinderError(f"index already exists: {stmt.name}")
-        existing = table.index_for(col.name)
+        existing = table.index_for(columns[0])
         if existing is not None:
-            raise BinderError(f"column {stmt.table}.{stmt.column} is already indexed by {existing.name}")
-        btree = BTree.create(txn)
+            raise BinderError(f"column {stmt.table}.{columns[0]} is already indexed by {existing.name}")
+        types = [table.columns[table.column_index(cname)].type for cname in columns]
         heap = HeapFile(txn, table.first_page, table.last_page)
-        for rid, data in heap.scan():
-            values = decode_row(data, table.types)
-            value = values[ci]
-            if value is None:
-                continue
-            key = int(value)
-            if stmt.unique and btree.has_key(key):
-                raise ConstraintError(f"UNIQUE constraint failed: {stmt.table}.{stmt.column}")
-            btree.insert(key, pack_rid(rid))
-        table.indexes[stmt.name] = IndexDef(stmt.name, stmt.column, bool(stmt.unique), btree.root_page)
+        if len(columns) == 1 and types[0] == "INT":
+            btree = BTree.create(txn)
+            for rid, data in heap.scan():
+                values = decode_row(data, table.types)
+                value = values[table.column_index(columns[0])]
+                if value is None:
+                    continue
+                key = int(value)
+                if stmt.unique and btree.has_key(key):
+                    raise ConstraintError(_unique_message(table, columns))
+                btree.insert(key, pack_rid(rid))
+            table.indexes[stmt.name] = IndexDef(stmt.name, columns, bool(stmt.unique), btree.root_page)
+        else:
+            tree = KeyTree.create(txn)
+            for rid, data in heap.scan():
+                values = decode_row(data, table.types)
+                key = _index_key(table, columns, values)
+                if stmt.unique and _index_key_not_null(table, columns, values) and tree.has_key(key):
+                    raise ConstraintError(_unique_message(table, columns))
+                tree.insert(key, pack_rid(rid))
+            table.indexes[stmt.name] = IndexDef(
+                stmt.name, columns, bool(stmt.unique), tree.root_page, "bytes"
+            )
         self._sync_catalog(txn)
         return Result(kind="ddl", message=f"CREATE INDEX {stmt.name}")
 
@@ -386,16 +402,24 @@ class Database:
 
     def _index_insert(self, table: TableDef, txn: Transaction, values: list[object], rid: tuple[int, int]) -> None:
         for idx in table.indexes.values():
-            ci = table.column_index(idx.column)
-            value = values[ci]
-            if value is None:
-                continue
-            key = int(value)
-            btree = BTree(txn, idx.root)
-            if idx.unique and btree.has_key(key):
-                raise ConstraintError(f"UNIQUE constraint failed: {table.name}.{idx.column}")
-            btree.insert(key, pack_rid(rid))
-            idx.root = btree.root_page
+            if idx.kind == "int":
+                ci = table.column_index(idx.columns[0])
+                value = values[ci]
+                if value is None:
+                    continue
+                key = int(value)
+                btree = BTree(txn, idx.root)
+                if idx.unique and btree.has_key(key):
+                    raise ConstraintError(_unique_message(table, idx.columns))
+                btree.insert(key, pack_rid(rid))
+                idx.root = btree.root_page
+            else:
+                key = _index_key(table, idx.columns, values)
+                tree = KeyTree(txn, idx.root)
+                if idx.unique and _index_key_not_null(table, idx.columns, values) and tree.has_key(key):
+                    raise ConstraintError(_unique_message(table, idx.columns))
+                tree.insert(key, pack_rid(rid))
+                idx.root = tree.root_page
 
     def _update(self, stmt: ast.Update, txn: Transaction) -> Result:
         table = self.catalog.table(stmt.table)
@@ -431,18 +455,28 @@ class Database:
             if new_rid is None:
                 continue
             for idx in table.indexes.values():
-                ci = table.column_index(idx.column)
-                old_value = old_row[ci]
-                new_value = new_values[ci]
-                btree = BTree(txn, idx.root)
-                if old_value is not None:
-                    btree.delete(int(old_value), pack_rid(rid))
-                if new_value is not None:
-                    key = int(new_value)
-                    if idx.unique and btree.has_key(key):
-                        raise ConstraintError(f"UNIQUE constraint failed: {table.name}.{idx.column}")
-                    btree.insert(key, pack_rid(new_rid))
-                idx.root = btree.root_page
+                if idx.kind == "int":
+                    ci = table.column_index(idx.columns[0])
+                    old_value = old_row[ci]
+                    new_value = new_values[ci]
+                    btree = BTree(txn, idx.root)
+                    if old_value is not None:
+                        btree.delete(int(old_value), pack_rid(rid))
+                    if new_value is not None:
+                        key = int(new_value)
+                        if idx.unique and btree.has_key(key):
+                            raise ConstraintError(_unique_message(table, idx.columns))
+                        btree.insert(key, pack_rid(new_rid))
+                    idx.root = btree.root_page
+                else:
+                    tree = KeyTree(txn, idx.root)
+                    old_key = _index_key(table, idx.columns, old_row)
+                    new_key = _index_key(table, idx.columns, new_values)
+                    tree.delete(old_key, pack_rid(rid))
+                    if idx.unique and _index_key_not_null(table, idx.columns, new_values) and tree.has_key(new_key):
+                        raise ConstraintError(_unique_message(table, idx.columns))
+                    tree.insert(new_key, pack_rid(new_rid))
+                    idx.root = tree.root_page
             rowcount += 1
         table.last_page = heap.last_page
         self._sync_catalog(txn)
@@ -466,18 +500,49 @@ class Database:
             if not heap.delete(rid):
                 continue
             for idx in table.indexes.values():
-                ci = table.column_index(idx.column)
-                value = row[ci]
-                if value is None:
-                    continue
-                btree = BTree(txn, idx.root)
-                btree.delete(int(value), pack_rid(rid))
-                idx.root = btree.root_page
+                if idx.kind == "int":
+                    ci = table.column_index(idx.columns[0])
+                    value = row[ci]
+                    if value is None:
+                        continue
+                    btree = BTree(txn, idx.root)
+                    btree.delete(int(value), pack_rid(rid))
+                    idx.root = btree.root_page
+                else:
+                    tree = KeyTree(txn, idx.root)
+                    tree.delete(_index_key(table, idx.columns, row), pack_rid(rid))
+                    idx.root = tree.root_page
             rowcount += 1
         table.row_count = max(0, table.row_count - rowcount)
         self._sync_catalog(txn)
         rows_word = "row" if rowcount == 1 else "rows"
         return Result(kind="dml", rowcount=rowcount, message=f"DELETE {rowcount} {rows_word}")
+
+
+def _index_key(table: TableDef, columns: list[str], values: list[object] | tuple[object, ...]) -> bytes:
+    """Encode the values of ``columns`` into one composite index key."""
+    indices: list[int] = []
+    types: list[str] = []
+    for name in columns:
+        ci = table.column_index(name)
+        if ci is None:
+            raise BinderError(f"table {table.name} has no column named {name}")
+        indices.append(ci)
+        types.append(table.columns[ci].type)
+    return encode_key([values[ci] for ci in indices], types)
+
+
+def _index_key_not_null(table: TableDef, columns: list[str], values: list[object] | tuple[object, ...]) -> bool:
+    """True when every indexed column of the row is non-NULL (so UNIQUE applies)."""
+    for name in columns:
+        ci = table.column_index(name)
+        if ci is None or values[ci] is None:
+            return False
+    return True
+
+
+def _unique_message(table: TableDef, columns: list[str]) -> str:
+    return "UNIQUE constraint failed: " + ", ".join(f"{table.name}.{name}" for name in columns)
 
 
 def _table_scope(table: TableDef) -> Scope:

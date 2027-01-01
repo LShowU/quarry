@@ -199,8 +199,13 @@ class DropTable:
 class CreateIndex:
     name: str
     table: str
-    column: str
+    columns: list[str]
     unique: bool = False
+
+    @property
+    def column(self) -> str:
+        """The leading indexed column (compatibility helper for single-column code)."""
+        return self.columns[0]
 
 
 @dataclass

@@ -134,7 +134,7 @@ def repl(db: Database, fmt: str = "table", timer: bool = False, out=None) -> Non
             for tname, table in db.catalog.tables.items():
                 for idx in table.indexes.values():
                     kind = "UNIQUE " if idx.unique else ""
-                    print(f"{idx.name}: {kind}INDEX ON {tname}({idx.column})", file=out)
+                    print(f"{idx.name}: {kind}INDEX ON {tname}({', '.join(idx.columns)})", file=out)
         elif cmd == ".mode":
             if len(parts) == 2 and parts[1] in ("table", "csv", "json"):
                 fmt = parts[1]

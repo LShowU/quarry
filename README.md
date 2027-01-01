@@ -15,7 +15,7 @@ It is small enough to read end-to-end (about 5,000 lines of library code) and co
 enough to run real analytical and transactional workloads:
 
 - `BEGIN` / `COMMIT` / `ROLLBACK`, per-statement atomicity, multi-statement scripts
-- 4 KiB pages, slotted heap pages, persistent B+ tree indexes with duplicate keys
+- 4 KiB pages, slotted heap pages, persistent B+ tree indexes (int64 keys and composite byte keys) with duplicate keys
 - ARIES-flavoured WAL: page images + commit records, redo on reopen, torn-tail tolerant
 - `INNER` / `LEFT` / `CROSS` joins, hash joins, correlated subqueries, `IN` / `EXISTS`
 - `GROUP BY ... HAVING`, `DISTINCT`, `UNION [ALL]`, `ORDER BY` (aliases, ordinals, hidden columns)
@@ -109,12 +109,21 @@ Sort  keys=[salary DESC]  [est rows=1]
 
 | Area | Supported |
 | --- | --- |
-| DDL | `CREATE TABLE [IF NOT EXISTS]`, column `INT` / `REAL` / `TEXT` / `BOOL`, `NOT NULL`, `DEFAULT`, `PRIMARY KEY`, `UNIQUE`, `DROP TABLE [IF EXISTS]`, `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` |
+| DDL | `CREATE TABLE [IF NOT EXISTS]`, column `INT` / `REAL` / `TEXT` / `BOOL`, `NOT NULL`, `DEFAULT`, `PRIMARY KEY`, `UNIQUE`, `DROP TABLE [IF EXISTS]`, `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (col1, col2, ...)` |
 | DML | `INSERT INTO ... VALUES (...), (...)` (column list optional), `INSERT INTO t [(cols)] SELECT ...`, `UPDATE ... SET ... [WHERE ...]`, `DELETE FROM ... [WHERE ...]` |
 | Queries | `SELECT [DISTINCT]`, `*`, `t.*`, aliases, `FROM` table / derived table / subquery / `WITH` query name, `WITH name AS (query) [, ...] <query>`, `INNER` / `LEFT [OUTER]` / `CROSS JOIN`, `ON`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY ... ASC/DESC` (multiple keys, aliases, ordinals), `LIMIT`, `OFFSET`, `UNION [ALL]` |
 | Predicates | `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL`, `[NOT] BETWEEN`, `[NOT] IN (list \| subquery)`, `[NOT] LIKE` (`%`, `_`), `[NOT] EXISTS`, scalar subqueries |
 | Expressions | `+ - * / %`, unary `-`, `CASE WHEN ... THEN ... ELSE ... END`, `CASE expr WHEN ...` |
 | Aggregates | `COUNT(*)`, `COUNT(expr)`, `SUM`, `AVG`, `MIN`, `MAX`, `DISTINCT` inside aggregates |
+
+`CREATE [UNIQUE] INDEX name ON table (col1, col2, ...)` builds a composite index over
+one or more columns of any supported type. Index keys are encoded as order-preserving
+byte strings (NULL < INT < REAL < TEXT < BOOL), and the planner uses the index for
+equality on the leading column, a range on the leading column, equality on all columns,
+and an equality prefix followed by a range on the next column; `EXPLAIN` shows the
+chosen `IndexScan`. A `UNIQUE` index compares the whole column tuple. Rows with `NULL`
+in any indexed column are still stored in the index (so prefix scans see them), but
+such rows are never considered duplicates.
 | Functions | `COALESCE`, `IFNULL`, `NULLIF`, `LOWER`, `UPPER`, `LENGTH`, `ABS`, `ROUND`, `SUBSTR`/`SUBSTRING`, `TRIM`, `LTRIM`, `RTRIM`, `TYPEOF`, `CONCAT`, `MOD` |
 | Transactions | `BEGIN [TRANSACTION]`, `COMMIT`, `ROLLBACK`; autocommit when no transaction is open |
 | Introspection | `EXPLAIN`, `EXPLAIN ANALYZE` |
@@ -236,11 +245,16 @@ This is an educational engine, not a production database. Known simplifications:
   `WITH` clause is only accepted at the start of a statement, not inside a subquery.
 - `INSERT INTO ... SELECT` materialises the whole source before inserting, so a query that
   reads the target table sees its pre-insert contents.
-- `PRIMARY KEY` and `UNIQUE` are only allowed on `INT` columns; uniqueness is enforced
-  through the index and `NULL`s are not considered duplicates.
+- Column-level `PRIMARY KEY` and `UNIQUE` are only allowed on `INT` columns; uniqueness
+  is enforced through the index and `NULL`s are not considered duplicates. A separate
+  `CREATE UNIQUE INDEX` may cover columns of any supported type.
 - `TEXT` values are limited to 65,535 bytes; the JSON catalog must fit in a single page
   (about 4 KiB).
 - B+ tree deletes do not merge or rebalance nodes; freed space is not reclaimed.
+- An index key must fit in a single 4 KiB page (roughly 4 KB after encoding). Very long
+  `TEXT` values, or composites whose encoded columns exceed that, are rejected when the
+  index is built or maintained. Indexes are not used for `ORDER BY`, joins, `IN` lists or
+  predicates on non-leading columns alone.
 - No `FLOAT`/`DECIMAL`/`DATE`/`BLOB` types, no outer-join duplicate-key semantics
   beyond what the tests cover, no planner statistics beyond row counts.
 - The optimizer does not reorder joins; it only chooses access paths and join algorithms.
@@ -251,9 +265,9 @@ This is an educational engine, not a production database. Known simplifications:
 $ python -m unittest discover -s tests -v
 ```
 
-305 tests cover the lexer, parser, value encoding, storage primitives (pager, heap,
-B+ tree, WAL recovery), DDL/DML, query semantics, common table expressions, expressions,
-optimizer rules, transactions and the CLI/REPL.
+328 tests cover the lexer, parser, value encoding, storage primitives (pager, heap,
+B+ tree, byte-key tree, WAL recovery), DDL/DML, query semantics, composite indexes,
+common table expressions, expressions, optimizer rules, transactions and the CLI/REPL.
 
 ```
 quarry/
@@ -262,7 +276,8 @@ quarry/
   operators.py expr.py                 execution and expression evaluation
   database.py catalog.py values.py     statement execution and catalog
   importer.py cli.py                   CSV import and command line
-  storage/pager.py heap.py btree.py    pages, heap files, indexes
+  storage/pager.py heap.py btree.py    pages, heap files, int64 indexes
+  storage/keytree.py                   byte-key B+ tree for composite indexes
   storage/wal.py txn.py                write-ahead log and transactions
   examples/                            demo.sql, employees.csv
   tests/                               unittest suite

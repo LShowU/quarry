@@ -26,6 +26,7 @@ from .planner import (
 )
 from .storage.btree import BTree
 from .storage.heap import HeapFile, unpack_rid
+from .storage.keytree import KeyTree
 from .values import decode_row
 
 Row = tuple
@@ -105,9 +106,14 @@ def _scan(plan: Scan, ctx: ExecContext) -> Iterator[Row]:
 def _index_scan(plan: IndexScan, ctx: ExecContext) -> Iterator[Row]:
     table = plan.table
     types = table.types
-    btree = BTree(ctx.db.store, plan.index.root)
     heap = HeapFile(ctx.db.store, table.first_page, table.last_page)
-    for _key, rid_code in btree.iter_range(plan.lo, plan.hi, plan.lo_inc, plan.hi_inc):
+    if plan.index.kind == "int":
+        tree = BTree(ctx.db.store, plan.index.root)
+        entries = tree.iter_range(plan.lo, plan.hi, plan.lo_inc, plan.hi_inc)
+    else:
+        key_tree = KeyTree(ctx.db.store, plan.index.root)
+        entries = key_tree.iter_range(plan.key_lo, plan.key_hi, plan.lo_inc, plan.hi_inc)
+    for _key, rid_code in entries:
         data = heap.get(unpack_rid(rid_code))
         if data is not None:
             yield decode_row(data, types)

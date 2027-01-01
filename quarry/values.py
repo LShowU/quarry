@@ -180,3 +180,48 @@ def format_value(value: object) -> str:
             return f"{value:.1f}"
         return repr(value)
     return str(value)
+
+
+# ------------------------------------------------------------ index key encoding
+#: Type tags used by the index key encoding.  A tag is a single byte, so the
+#: tags themselves decide how values of different types compare against each
+#: other: NULL first, then INT, REAL, TEXT and BOOL.
+_TAG_NULL = 0x00
+_TAG_INT = 0x01
+_TAG_REAL = 0x02
+_TAG_TEXT = 0x03
+_TAG_BOOL = 0x04
+
+
+def encode_key_value(value: object, typ: str) -> bytes:
+    """Encode one value so that byte order equals SQL order.
+
+    NULL sorts before every other value (as in SQLite), INT and BOOL compare
+    numerically, REAL compares numerically with the sign bit flipped for
+    negatives, and TEXT compares by code point.  Every encoding is
+    self-delimiting, so a composite key is just the concatenation of its parts.
+    """
+    if value is None:
+        return bytes([_TAG_NULL])
+    if typ == INT:
+        return bytes([_TAG_INT]) + struct.pack(">Q", int(value) + 2**63)  # type: ignore[arg-type]
+    if typ == REAL:
+        bits = struct.unpack(">Q", struct.pack(">d", float(value)))[0]  # type: ignore[arg-type]
+        bits ^= 0xFFFFFFFFFFFFFFFF if bits & (1 << 63) else 1 << 63
+        return bytes([_TAG_REAL]) + struct.pack(">Q", bits)
+    if typ == BOOL:
+        return bytes([_TAG_BOOL, 1 if value else 0])
+    if typ == TEXT:
+        out = bytearray([_TAG_TEXT])
+        for byte in str(value).encode("utf-8"):
+            out += b"\x00\xff" if byte == 0 else bytes([byte])
+        out += b"\x00\x00"  # terminator: shorter prefixes sort first
+        return bytes(out)
+    raise TypeMismatch(f"unknown type: {typ}")
+
+
+def encode_key(values: list[object] | tuple[object, ...], types: list[str] | tuple[str, ...]) -> bytes:
+    """Encode a tuple of column values into one composite B+ tree key."""
+    if len(values) != len(types):
+        raise TypeMismatch(f"index key has {len(values)} value(s) for {len(types)} type(s)")
+    return b"".join(encode_key_value(value, typ) for value, typ in zip(values, types))

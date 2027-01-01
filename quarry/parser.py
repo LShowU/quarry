@@ -143,9 +143,11 @@ class Parser:
             self.expect_kw("ON")
             table = self.expect_ident("table name")
             self.expect_op("(")
-            column = self.expect_ident("column name")
+            columns = [self.expect_ident("column name")]
+            while self.accept_op(","):
+                columns.append(self.expect_ident("column name"))
             self.expect_op(")")
-            return ast.CreateIndex(name, table, column, unique)
+            return ast.CreateIndex(name, table, columns, unique)
         self.fail("expected TABLE or INDEX after CREATE")
 
     def parse_column_def(self) -> ast.ColumnDef:

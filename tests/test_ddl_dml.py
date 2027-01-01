@@ -83,8 +83,9 @@ class DDLTests(BaseDB):
         self.db.execute("INSERT INTO t VALUES (1, 10, 'a')")
         with self.assertRaises(BinderError):
             self.db.execute("CREATE INDEX i1 ON t (nope)")
-        with self.assertRaises(BinderError):
-            self.db.execute("CREATE INDEX i2 ON t (label)")
+        # non-INT columns are indexable (byte-key indexes)
+        self.db.execute("CREATE INDEX i2 ON t (label)")
+        self.assertIsNotNone(self.db.catalog.table("t").index_for("label"))
         self.db.execute("CREATE INDEX i3 ON t (n)")
         with self.assertRaises(BinderError):
             self.db.execute("CREATE INDEX i4 ON t (n)")

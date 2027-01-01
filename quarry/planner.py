@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 
 from . import ast_nodes as ast
 from .catalog import Catalog, IndexDef, TableDef
-from .errors import BinderError
+from .errors import BinderError, TypeMismatch
 from .expr import (
     AGG_FUNCS,
     SCALAR_FUNCS,
@@ -34,6 +34,7 @@ from .expr import (
     remap_expr,
     split_and,
 )
+from .values import coerce, encode_key, encode_key_value
 
 
 # ===================================================================== scopes
@@ -72,6 +73,10 @@ class IndexScan(Plan):
     hi: int | None = None
     lo_inc: bool = True
     hi_inc: bool = True
+    key_lo: bytes | None = None
+    key_hi: bytes | None = None
+    lo_desc: str | None = None
+    hi_desc: str | None = None
 
 
 @dataclass
@@ -829,6 +834,8 @@ def estimate_rows(plan: Plan) -> int:
     if isinstance(plan, IndexScan):
         if plan.lo is not None and plan.hi is not None and plan.lo == plan.hi:
             return 1
+        if plan.key_lo is not None and plan.key_hi is not None and plan.key_lo == plan.key_hi:
+            return 1
         return max(1, plan.table.row_count // 10)
     if isinstance(plan, Values):
         return len(plan.rows)
@@ -919,74 +926,72 @@ def _choose_join(plan: Join, left: Plan, right: Plan) -> Plan:
     )
 
 
-def _int_literal(expr: object) -> int | None:
-    if isinstance(expr, ast.Literal) and isinstance(expr.value, int) and not isinstance(expr.value, bool):
-        return expr.value
-    return None
+def _prefix_successor(prefix: bytes) -> bytes | None:
+    """Smallest byte string greater than every string with ``prefix`` as a prefix."""
+    data = bytearray(prefix)
+    while data and data[-1] == 0xFF:
+        data.pop()
+    if not data:
+        return None
+    data[-1] += 1
+    return bytes(data)
+
+
+def _literal_for_column(expr: object, col_type: str) -> tuple[bool, object]:
+    """Coerce a literal to a column type; NULL and incompatible values are unusable."""
+    if not isinstance(expr, ast.Literal):
+        return False, None
+    value = expr.value
+    if value is None:
+        return False, None
+    try:
+        return True, coerce(value, col_type)
+    except TypeMismatch:
+        return False, None
 
 
 _FLIP = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "=": "="}
 
 
-def _index_predicate(cond: object, table: TableDef) -> tuple[str, str, int] | None:
-    """Recognise ``col <op> <int literal>`` (and BETWEEN) for an indexed INT column."""
-    if isinstance(cond, ast.Between) and isinstance(cond.expr, ColRef) and not cond.negated:
-        low = _int_literal(cond.low)
-        high = _int_literal(cond.high)
-        if low is None or high is None:
-            return None
-        col = table.columns[cond.expr.index]
-        if col.type != "INT" or table.index_for(col.name) is None:
-            return None
-        return ("between", col.name, (low, high))  # type: ignore[return-value]
-    if not isinstance(cond, ast.Binary) or cond.op not in _FLIP:
-        return None
-    left, right = cond.left, cond.right
-    if isinstance(left, ColRef) and _int_literal(right) is not None:
-        col_ref, value, op = left, _int_literal(right), cond.op
-    elif isinstance(right, ColRef) and _int_literal(left) is not None:
-        col_ref, value, op = right, _int_literal(left), _FLIP[cond.op]
-    else:
-        return None
-    col = table.columns[col_ref.index]
-    if col.type != "INT" or table.index_for(col.name) is None:
-        return None
-    return (op, col.name, value)  # type: ignore[return-value]
-
-
-def _choose_index_scan(scan: Scan, filter_node: Filter) -> Plan:
-    table = scan.table
-    conjuncts = split_and(filter_node.cond)
-    constraints: dict[str, list[tuple[str, object]]] = {}
-    used: set[int] = set()
-    for ci, c in enumerate(conjuncts):
-        info = _index_predicate(c, table)
-        if info is None:
+def _collect_constraints(conjuncts: list[object], table: TableDef) -> dict[str, list[tuple[str, object, int]]]:
+    """Find ``col <op> <literal>`` and ``col BETWEEN a AND b`` predicates per column."""
+    constraints: dict[str, list[tuple[str, object, int]]] = {}
+    for ci, cond in enumerate(conjuncts):
+        if isinstance(cond, ast.Between) and isinstance(cond.expr, ColRef) and not cond.negated:
+            if not (0 <= cond.expr.index < len(table.columns)):
+                continue
+            col = table.columns[cond.expr.index]
+            ok_low, low = _literal_for_column(cond.low, col.type)
+            ok_high, high = _literal_for_column(cond.high, col.type)
+            if ok_low and ok_high:
+                constraints.setdefault(col.name, []).append((">=", low, ci))
+                constraints.setdefault(col.name, []).append(("<=", high, ci))
             continue
-        op, colname, value = info
-        if op == "between":
-            low, high = value  # type: ignore[misc]
-            constraints.setdefault(colname, []).append((">=", low))
-            constraints.setdefault(colname, []).append(("<=", high))
+        if not isinstance(cond, ast.Binary) or cond.op not in _FLIP:
+            continue
+        left, right = cond.left, cond.right
+        if isinstance(left, ColRef) and isinstance(right, ast.Literal):
+            col_ref, lit, op = left, right, cond.op
+        elif isinstance(right, ColRef) and isinstance(left, ast.Literal):
+            col_ref, lit, op = right, left, _FLIP[cond.op]
         else:
-            constraints.setdefault(colname, []).append((op, value))
-        used.add(ci)
-    if not constraints:
-        return Filter(labels=filter_node.labels, types=filter_node.types, child=scan, cond=filter_node.cond)
-    # prefer a column with an equality constraint
-    chosen = None
-    for colname, items in constraints.items():
-        if any(op == "=" for op, _ in items):
-            chosen = colname
-            break
-    if chosen is None:
-        chosen = max(constraints, key=lambda name: len(constraints[name]))
-    index = table.index_for(chosen)
-    assert index is not None
+            continue
+        if not (0 <= col_ref.index < len(table.columns)):
+            continue
+        col = table.columns[col_ref.index]
+        ok, value = _literal_for_column(lit, col.type)
+        if not ok:
+            continue
+        constraints.setdefault(col.name, []).append((op, value, ci))
+    return constraints
+
+
+def _merge_int_bounds(items: list[tuple[str, object, int]]) -> tuple[int | None, int | None, bool, bool] | None:
+    """Merge all constraints on one INT column; ``None`` means the range is empty."""
     lo: int | None = None
     hi: int | None = None
     lo_inc = hi_inc = True
-    for op, value in constraints[chosen]:
+    for op, value, _ci in items:
         value = int(value)  # type: ignore[arg-type]
         if op == "=":
             lo, hi, lo_inc, hi_inc = value, value, True, True
@@ -1003,19 +1008,172 @@ def _choose_index_scan(scan: Scan, filter_node: Filter) -> Plan:
             if hi is None or value < hi or (value == hi and hi_inc):
                 hi, hi_inc = value, True
         if lo is not None and hi is not None and (lo > hi or (lo == hi and not (lo_inc and hi_inc))):
-            empty = Values(labels=list(scan.labels), types=list(scan.types), rows=[])
-            return empty
-    idx_scan = IndexScan(
-        labels=list(scan.labels), types=list(scan.types), table=table, alias=scan.alias, index=index,
-        lo=lo, hi=hi, lo_inc=lo_inc, hi_inc=hi_inc,
-    )
-    # recompute which conjuncts were fully consumed by this index
-    remaining: list[object] = []
-    for ci, c in enumerate(conjuncts):
-        info = _index_predicate(c, table)
-        if info is not None and info[1] == chosen:
+            return None
+    return lo, hi, lo_inc, hi_inc
+
+
+def _index_candidate(
+    idx: IndexDef,
+    constraints: dict[str, list[tuple[str, object, int]]],
+    table: TableDef,
+) -> dict | None:
+    """Describe how ``idx`` can serve the collected predicates, or ``None``."""
+    if idx.kind == "int":
+        if len(idx.columns) != 1:
+            return None
+        items = constraints.get(idx.columns[0])
+        if not items:
+            return None
+        bounds = _merge_int_bounds(items)
+        if bounds is None:
+            return {"index": idx, "empty": True}
+        lo, hi, lo_inc, hi_inc = bounds
+        eq_count = 1 if any(op == "=" for op, _value, _ci in items) else 0
+        consumed = {ci for _op, _value, ci in items}
+        return {
+            "index": idx,
+            "kind": "int",
+            "lo": lo,
+            "hi": hi,
+            "lo_inc": lo_inc,
+            "hi_inc": hi_inc,
+            "consumed": consumed,
+            "score": (eq_count, 1, 1, -len(idx.columns)),
+        }
+    types = [table.columns[table.column_index(name)].type for name in idx.columns]
+    eq_values: list[object] = []
+    consumed: set[int] = set()
+    i = 0
+    while i < len(idx.columns):
+        items = constraints.get(idx.columns[i], [])
+        eq_items = [(value, ci) for op, value, ci in items if op == "="]
+        if not eq_items:
+            break
+        value = eq_items[0][0]
+        eq_values.append(value)
+        for op, item_value, ci in items:
+            if op == "=" and item_value == value:
+                consumed.add(ci)
+        i += 1
+    if i == 0:
+        first_items = constraints.get(idx.columns[0], [])
+        if not any(op != "=" for op, _value, _ci in first_items):
+            return None
+    base = encode_key(eq_values, types[:i]) if i else b""
+    lo: bytes | None = None
+    hi: bytes | None = None
+    lo_inc = hi_inc = True
+    lo_desc: str | None = None
+    hi_desc: str | None = None
+    has_range = False
+    if i == len(idx.columns):
+        lo = hi = base
+        lo_inc = hi_inc = True
+        lo_desc = hi_desc = repr(tuple(eq_values))
+    else:
+        bound_type = types[i]
+        range_items = [
+            (op, value, ci)
+            for op, value, ci in constraints.get(idx.columns[i], [])
+            if op != "="
+        ]
+        if range_items:
+            has_range = True
+            low_candidates: list[tuple[bytes, bool, object]] = []
+            high_candidates: list[tuple[bytes, bool, object]] = []
+            for op, value, _ci in range_items:
+                encoded = encode_key_value(value, bound_type)
+                if op == ">":
+                    nxt = _prefix_successor(base + encoded)
+                    if nxt is not None:
+                        low_candidates.append((nxt, True, value))
+                elif op == ">=":
+                    low_candidates.append((base + encoded, True, value))
+                elif op == "<":
+                    high_candidates.append((base + encoded, False, value))
+                elif op == "<=":
+                    nxt = _prefix_successor(base + encoded)
+                    if nxt is not None:
+                        high_candidates.append((nxt, False, value))
+            low_value: object = None
+            high_value: object = None
+            for cand, inc, value in low_candidates:
+                if lo is None or cand > lo or (cand == lo and not inc and lo_inc):
+                    lo, lo_inc, low_value = cand, inc, value
+            for cand, inc, value in high_candidates:
+                if hi is None or cand < hi or (cand == hi and not inc and hi_inc):
+                    hi, hi_inc, high_value = cand, inc, value
+            if lo is None and base:
+                lo, lo_inc, low_value = base, True, None
+            if hi is None and base:
+                hi, hi_inc = _prefix_successor(base), False
+                high_value = None
+            if lo is not None and hi is not None and (lo > hi or (lo == hi and not (lo_inc and hi_inc))):
+                return {"index": idx, "empty": True}
+            if lo is not None:
+                lo_desc = repr(tuple(eq_values + ([low_value] if low_value is not None else [])))
+            else:
+                lo_desc = "-inf"
+            if hi is not None:
+                if high_value is not None or not base:
+                    hi_desc = repr(tuple(eq_values + ([high_value] if high_value is not None else [])))
+                else:
+                    hi_desc = "end of prefix"
+            else:
+                hi_desc = "inf"
+        elif i > 0:
+            lo, lo_inc = base, True
+            hi, hi_inc = _prefix_successor(base), False
+            lo_desc = repr(tuple(eq_values))
+            hi_desc = "end of prefix"
+        else:
+            return None
+    return {
+        "index": idx,
+        "kind": "bytes",
+        "key_lo": lo,
+        "key_hi": hi,
+        "lo_inc": lo_inc,
+        "hi_inc": hi_inc,
+        "lo_desc": lo_desc,
+        "hi_desc": hi_desc,
+        "consumed": consumed,
+        "score": (i, 1 if has_range else 0, 0, -len(idx.columns)),
+    }
+
+
+def _choose_index_scan(scan: Scan, filter_node: Filter) -> Plan:
+    table = scan.table
+    conjuncts = split_and(filter_node.cond)
+    constraints = _collect_constraints(conjuncts, table)
+    if not constraints:
+        return Filter(labels=filter_node.labels, types=filter_node.types, child=scan, cond=filter_node.cond)
+    best: dict | None = None
+    for idx in table.indexes.values():
+        cand = _index_candidate(idx, constraints, table)
+        if cand is None:
             continue
-        remaining.append(c)
+        if cand.get("empty"):
+            return Values(labels=list(scan.labels), types=list(scan.types), rows=[])
+        if best is None or cand["score"] > best["score"]:
+            best = cand
+    if best is None:
+        return Filter(labels=filter_node.labels, types=filter_node.types, child=scan, cond=filter_node.cond)
+    idx = best["index"]
+    if best["kind"] == "int":
+        idx_scan = IndexScan(
+            labels=list(scan.labels), types=list(scan.types), table=table, alias=scan.alias, index=idx,
+            lo=best["lo"], hi=best["hi"], lo_inc=best["lo_inc"], hi_inc=best["hi_inc"],
+        )
+    else:
+        idx_scan = IndexScan(
+            labels=list(scan.labels), types=list(scan.types), table=table, alias=scan.alias, index=idx,
+            lo_inc=best["lo_inc"], hi_inc=best["hi_inc"],
+            key_lo=best["key_lo"], key_hi=best["key_hi"],
+            lo_desc=best["lo_desc"], hi_desc=best["hi_desc"],
+        )
+    consumed: set[int] = best["consumed"]
+    remaining = [c for ci, c in enumerate(conjuncts) if ci not in consumed]
     if remaining:
         return Filter(labels=idx_scan.labels, types=idx_scan.types, child=idx_scan, cond=combine_and(remaining))
     return idx_scan
@@ -1036,9 +1194,15 @@ def explain_plan(plan: Plan, stats: dict[int, tuple[int, float]] | None = None) 
 
 def _node_line(node: Plan, stats: dict[int, tuple[int, float]] | None) -> str:
     if isinstance(node, IndexScan):
-        lo = "-inf" if node.lo is None else str(node.lo)
-        hi = "inf" if node.hi is None else str(node.hi)
-        head = f"IndexScan  table={node.table.name}  index={node.index.name}  lo={lo} ({'>=' if node.lo_inc else '>'})  hi={hi} ({'<=' if node.hi_inc else '<'})"
+        if node.index.kind == "int":
+            lo = "-inf" if node.lo is None else str(node.lo)
+            hi = "inf" if node.hi is None else str(node.hi)
+            head = f"IndexScan  table={node.table.name}  index={node.index.name}  lo={lo} ({'>=' if node.lo_inc else '>'})  hi={hi} ({'<=' if node.hi_inc else '<'})"
+        else:
+            lo = node.lo_desc if node.lo_desc is not None else "-inf"
+            hi = node.hi_desc if node.hi_desc is not None else "inf"
+            cols = ", ".join(node.index.columns)
+            head = f"IndexScan  table={node.table.name}  index={node.index.name}  columns=({cols})  lo={lo}  hi={hi}"
     elif isinstance(node, Scan):
         head = f"SeqScan  table={node.table.name}  alias={node.alias}"
     elif isinstance(node, Values):

@@ -42,16 +42,39 @@ class ColumnInfo:
 @dataclass
 class IndexDef:
     name: str
-    column: str
+    columns: list[str]
     unique: bool
     root: int
+    #: ``"int"`` for the legacy int64 B+ tree, ``"bytes"`` for the byte-key tree
+    kind: str = "int"
+
+    @property
+    def column(self) -> str:
+        """The leading indexed column (compatibility helper for single-column code)."""
+        return self.columns[0]
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "column": self.column, "unique": self.unique, "root": self.root}
+        return {
+            "name": self.name,
+            "columns": list(self.columns),
+            "unique": self.unique,
+            "root": self.root,
+            "kind": self.kind,
+        }
 
     @classmethod
     def from_dict(cls, d: dict) -> "IndexDef":
-        return cls(name=d["name"], column=d["column"], unique=bool(d["unique"]), root=int(d["root"]))
+        if "columns" in d:
+            columns = [str(c) for c in d["columns"]]
+        else:  # catalogs written before composite indexes stored a single ``column``
+            columns = [str(d["column"])]
+        return cls(
+            name=d["name"],
+            columns=columns,
+            unique=bool(d["unique"]),
+            root=int(d["root"]),
+            kind=str(d.get("kind", "int")),
+        )
 
 
 @dataclass
@@ -84,8 +107,9 @@ class TableDef:
         return None
 
     def index_for(self, column: str) -> IndexDef | None:
+        """Return the first index whose leading column is ``column``."""
         for idx in self.indexes.values():
-            if idx.column == column:
+            if idx.columns and idx.columns[0] == column:
                 return idx
         return None
 
