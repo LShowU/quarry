@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from . import ast_nodes as ast
@@ -169,7 +170,7 @@ class Database:
             self._store = None
 
     def _dispatch(self, stmt: object, txn: Transaction) -> Result:
-        if isinstance(stmt, (ast.Select, ast.Union)):
+        if isinstance(stmt, (ast.Select, ast.Union, ast.With)):
             return self._select(stmt)
         if isinstance(stmt, ast.Explain):
             return self._explain(stmt)
@@ -201,7 +202,7 @@ class Database:
 
     def _explain(self, stmt: ast.Explain) -> Result:
         inner = stmt.stmt
-        if not isinstance(inner, (ast.Select, ast.Union)):
+        if not isinstance(inner, (ast.Select, ast.Union, ast.With)):
             raise BinderError("EXPLAIN is only supported for SELECT queries")
         plan = self._plan_query(inner)
         if stmt.analyze:
@@ -330,21 +331,22 @@ class Database:
                 if ci in col_indices:
                     raise BinderError(f"duplicate column name: {cname}")
                 col_indices.append(ci)
-        binder = Binder(self.catalog)
+        if stmt.query is not None:
+            # the query is materialised first, so it may read the table it inserts into
+            rows: Iterator[tuple] | list[tuple] = self._query_rows(stmt.query)
+        else:
+            rows = self._const_rows(stmt.rows or [])
         heap = HeapFile(txn, table.first_page, table.last_page)
         rowcount = 0
-        for expr_row in stmt.rows:
-            if len(expr_row) != len(col_indices):
+        for raw_row in rows:
+            if len(raw_row) != len(col_indices):
                 raise BinderError(
-                    f"INSERT has {len(expr_row)} value(s) for {len(col_indices)} target column(s)"
+                    f"INSERT has {len(raw_row)} value(s) for {len(col_indices)} target column(s)"
                 )
             values: list[object] = [None] * ncols
             specified = set(col_indices)
-            for ci, expr in zip(col_indices, expr_row):
-                bound = fold_constants_expr(binder.bind_expr(expr, _EMPTY_SCOPE, ()))
-                if not isinstance(bound, ast.Literal):
-                    raise BinderError("INSERT values must be constant expressions")
-                values[ci] = bound.value
+            for ci, raw in zip(col_indices, raw_row):
+                values[ci] = raw
             for i, col in enumerate(table.columns):
                 if i in specified:
                     value = coerce(values[i], col.type, f"{table.name}.{col.name}")
@@ -363,6 +365,24 @@ class Database:
         self._sync_catalog(txn)
         rows_word = "row" if rowcount == 1 else "rows"
         return Result(kind="dml", rowcount=rowcount, message=f"INSERT {rowcount} {rows_word}")
+
+    def _const_rows(self, expr_rows: list[list[object]]) -> Iterator[tuple]:
+        """Yield the value rows of ``INSERT ... VALUES``, evaluating the constants lazily."""
+        binder = Binder(self.catalog)
+        for expr_row in expr_rows:
+            values: list[object] = []
+            for expr in expr_row:
+                bound = fold_constants_expr(binder.bind_expr(expr, _EMPTY_SCOPE, ()))
+                if not isinstance(bound, ast.Literal):
+                    raise BinderError("INSERT values must be constant expressions")
+                values.append(bound.value)
+            yield tuple(values)
+
+    def _query_rows(self, query: object) -> list[tuple]:
+        """Run the ``SELECT`` of ``INSERT ... SELECT`` and return its rows."""
+        plan = self._plan_query(query)
+        ctx = ExecContext(self)
+        return list(execute(plan, ctx))
 
     def _index_insert(self, table: TableDef, txn: Transaction, values: list[object], rid: tuple[int, int]) -> None:
         for idx in table.indexes.values():

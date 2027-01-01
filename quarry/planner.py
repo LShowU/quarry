@@ -304,11 +304,15 @@ def _ast_has_agg(node: object) -> bool:
 class Binder:
     def __init__(self, catalog: Catalog) -> None:
         self.catalog = catalog
+        #: ``WITH`` query name -> its finished plan, visible to the query being bound
+        self.cte_plans: dict[str, Plan] = {}
 
     # ------------------------------------------------------------------ query
     def bind_query(self, stmt: object, outer_scopes: tuple = ()) -> Plan:
         if isinstance(stmt, ast.Select):
             return self.bind_select(stmt, outer_scopes)
+        if isinstance(stmt, ast.With):
+            return self.bind_with(stmt, outer_scopes)
         if isinstance(stmt, ast.Union):
             left = self.bind_query(stmt.left, outer_scopes)
             right = self.bind_query(stmt.right, outer_scopes)
@@ -319,6 +323,21 @@ class Binder:
                 plan = self._bind_compound_tail(plan, stmt)
             return plan
         raise BinderError("unsupported query expression")
+
+    def bind_with(self, stmt: ast.With, outer_scopes: tuple) -> Plan:
+        """Bind a ``WITH`` query: each CTE is bound in order so it can use the ones before it."""
+        saved = dict(self.cte_plans)
+        seen: set[str] = set()
+        try:
+            for cte in stmt.ctes:
+                if cte.name in seen:
+                    raise BinderError(f"WITH query name {cte.name!r} specified more than once")
+                seen.add(cte.name)
+                logical = self.bind_query(cte.select, outer_scopes)
+                self.cte_plans[cte.name] = self._finish(logical)
+            return self.bind_query(stmt.query, outer_scopes)
+        finally:
+            self.cte_plans = saved
 
     def _bind_compound_tail(self, plan: Plan, stmt: ast.Union) -> Plan:
         labels = plan.labels
@@ -350,6 +369,9 @@ class Binder:
     # ------------------------------------------------------------------ FROM
     def bind_from(self, node: object, outer_scopes: tuple) -> tuple[Plan, Scope]:
         if isinstance(node, ast.TableRef):
+            cte_plan = self.cte_plans.get(node.name)
+            if cte_plan is not None:
+                return self._cte_source(node.name, cte_plan, node.alias)
             table = self.catalog.table(node.name)
             alias = node.alias or table.name
             labels = [f"{alias}.{c.name}" for c in table.columns]
@@ -380,6 +402,14 @@ class Binder:
             plan = Join(labels=labels, types=types, kind=node.kind, left=left, right=right, on=on)
             return plan, merged
         raise BinderError("unsupported FROM item")
+
+    def _cte_source(self, name: str, plan: Plan, alias: str | None) -> tuple[Plan, Scope]:
+        """Expose an already-bound ``WITH`` query as a FROM item."""
+        alias = alias or name
+        labels = [f"{alias}.{label}" for label in plan.labels]
+        source = SubqueryScan(labels=labels, types=list(plan.types), child=plan, alias=alias)
+        scope = Scope([ScopeCol(alias, plan.labels[i], i, plan.types[i]) for i in range(len(plan.labels))])
+        return source, scope
 
     # ------------------------------------------------------------ expressions
     def bind_expr(self, node: object, scope: Scope, outer_scopes: tuple) -> object:

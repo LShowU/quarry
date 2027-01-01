@@ -183,6 +183,74 @@ class InsertTests(BaseDB):
         self.assertEqual(self.one("SELECT MAX(id) FROM big"), 299)
 
 
+class InsertSelectTests(BaseDB):
+    def setUp(self):
+        super().setUp()
+        self.db.execute("CREATE TABLE src (id INT PRIMARY KEY, name TEXT, dept INT)")
+        self.db.execute("INSERT INTO src VALUES (1, 'alice', 1), (2, 'bob', 1), (3, 'carol', 2)")
+        self.db.execute("CREATE TABLE dst (id INT PRIMARY KEY, name TEXT, score INT DEFAULT 7)")
+
+    def test_insert_select_with_column_list(self):
+        r = self.db.execute("INSERT INTO dst (id, name) SELECT id, name FROM src WHERE dept = 1")
+        self.assertEqual((r.kind, r.rowcount), ("dml", 2))
+        self.assertEqual(self.q("SELECT id, name, score FROM dst ORDER BY id"), [(1, "alice", 7), (2, "bob", 7)])
+
+    def test_insert_select_without_column_list(self):
+        self.db.execute("CREATE TABLE t (id INT PRIMARY KEY, name TEXT, score INT)")
+        r = self.db.execute("INSERT INTO t SELECT id, name, dept FROM src ORDER BY id")
+        self.assertEqual(r.rowcount, 3)
+        self.assertEqual(self.q("SELECT * FROM t ORDER BY id"), [(1, "alice", 1), (2, "bob", 1), (3, "carol", 2)])
+
+    def test_insert_select_with_expressions_and_order_limit(self):
+        r = self.db.execute(
+            "INSERT INTO dst (id, name) SELECT id + 10, UPPER(name) FROM src ORDER BY id DESC LIMIT 2"
+        )
+        self.assertEqual(r.rowcount, 2)
+        self.assertEqual(self.q("SELECT id, name FROM dst ORDER BY id"), [(12, "BOB"), (13, "CAROL")])
+
+    def test_insert_select_empty_result(self):
+        r = self.db.execute("INSERT INTO dst (id, name) SELECT id, name FROM src WHERE id > 100")
+        self.assertEqual(r.rowcount, 0)
+        self.assertEqual(self.q("SELECT COUNT(*) FROM dst"), [(0,)])
+
+    def test_insert_select_from_the_same_table(self):
+        # the source is materialised first, so the scan does not see its own inserts
+        self.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)")
+        self.db.execute("INSERT INTO t VALUES (1, 10)")
+        r = self.db.execute("INSERT INTO t SELECT id + 10, n + 1 FROM t")
+        self.assertEqual(r.rowcount, 1)
+        self.assertEqual(self.q("SELECT id, n FROM t ORDER BY id"), [(1, 10), (11, 11)])
+
+    def test_insert_select_column_count_mismatch(self):
+        with self.assertRaises(BinderError) as ctx:
+            self.db.execute("INSERT INTO dst (id, name) SELECT id, name, dept FROM src")
+        self.assertIn("INSERT has 3 value(s) for 2 target column(s)", str(ctx.exception))
+        with self.assertRaises(BinderError) as ctx:
+            self.db.execute("INSERT INTO dst SELECT id, name FROM src")
+        self.assertIn("INSERT has 2 value(s) for 3 target column(s)", str(ctx.exception))
+        self.assertEqual(self.q("SELECT COUNT(*) FROM dst"), [(0,)])
+
+    def test_insert_select_type_error_rolls_back(self):
+        with self.assertRaises(TypeMismatch) as ctx:
+            self.db.execute("INSERT INTO dst (id, name) SELECT id, dept FROM src")
+        self.assertIn("expected TEXT for column 'dst.name'", str(ctx.exception))
+        self.assertEqual(self.q("SELECT COUNT(*) FROM dst"), [(0,)])
+
+    def test_insert_select_constraint_conflict_is_atomic(self):
+        self.db.execute("INSERT INTO dst VALUES (1, 'alice', 1)")
+        with self.assertRaises(ConstraintError):
+            self.db.execute("INSERT INTO dst (id, name) SELECT id, name FROM src ORDER BY id")
+        self.assertEqual(self.q("SELECT id FROM dst"), [(1,)])
+
+    def test_insert_select_unknown_column_and_table(self):
+        with self.assertRaises(BinderError):
+            self.db.execute("INSERT INTO dst (id, nope) SELECT id, name FROM src")
+        with self.assertRaises(BinderError):
+            self.db.execute("INSERT INTO dst (id, name) SELECT id, name FROM nope")
+        with self.assertRaises(BinderError):
+            self.db.execute("INSERT INTO nope SELECT id, name FROM src")
+
+
 class UpdateDeleteTests(BaseDB):
     def setUp(self):
         super().setUp()

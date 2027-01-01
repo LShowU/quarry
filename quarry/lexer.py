@@ -20,6 +20,7 @@ KEYWORDS = {
     "SET", "DELETE", "PRIMARY", "UNIQUE", "DEFAULT", "BEGIN", "COMMIT",
     "ROLLBACK", "EXPLAIN", "ANALYZE", "DISTINCT", "UNION", "ALL", "EXISTS",
     "CASE", "WHEN", "THEN", "ELSE", "END", "TRUE", "FALSE", "IF", "INDEX",
+    "WITH",
 }
 
 _TWO_CHAR_OPS = {"<=", ">=", "<>", "!="}

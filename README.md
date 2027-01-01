@@ -19,6 +19,8 @@ enough to run real analytical and transactional workloads:
 - ARIES-flavoured WAL: page images + commit records, redo on reopen, torn-tail tolerant
 - `INNER` / `LEFT` / `CROSS` joins, hash joins, correlated subqueries, `IN` / `EXISTS`
 - `GROUP BY ... HAVING`, `DISTINCT`, `UNION [ALL]`, `ORDER BY` (aliases, ordinals, hidden columns)
+- `WITH` common table expressions (several per statement, each may use the earlier ones)
+- `INSERT INTO ... SELECT ...` as well as `INSERT INTO ... VALUES ...`
 - `EXPLAIN` and `EXPLAIN ANALYZE` showing the chosen plan and actual row counts
 - CSV import with schema and type inference
 
@@ -108,8 +110,8 @@ Sort  keys=[salary DESC]  [est rows=1]
 | Area | Supported |
 | --- | --- |
 | DDL | `CREATE TABLE [IF NOT EXISTS]`, column `INT` / `REAL` / `TEXT` / `BOOL`, `NOT NULL`, `DEFAULT`, `PRIMARY KEY`, `UNIQUE`, `DROP TABLE [IF EXISTS]`, `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` |
-| DML | `INSERT INTO ... VALUES (...), (...)` (column list optional), `UPDATE ... SET ... [WHERE ...]`, `DELETE FROM ... [WHERE ...]` |
-| Queries | `SELECT [DISTINCT]`, `*`, `t.*`, aliases, `FROM` table / derived table / subquery, `INNER` / `LEFT [OUTER]` / `CROSS JOIN`, `ON`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY ... ASC/DESC` (multiple keys, aliases, ordinals), `LIMIT`, `OFFSET`, `UNION [ALL]` |
+| DML | `INSERT INTO ... VALUES (...), (...)` (column list optional), `INSERT INTO t [(cols)] SELECT ...`, `UPDATE ... SET ... [WHERE ...]`, `DELETE FROM ... [WHERE ...]` |
+| Queries | `SELECT [DISTINCT]`, `*`, `t.*`, aliases, `FROM` table / derived table / subquery / `WITH` query name, `WITH name AS (query) [, ...] <query>`, `INNER` / `LEFT [OUTER]` / `CROSS JOIN`, `ON`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY ... ASC/DESC` (multiple keys, aliases, ordinals), `LIMIT`, `OFFSET`, `UNION [ALL]` |
 | Predicates | `= <> != < <= > >=`, `AND OR NOT`, `IS [NOT] NULL`, `[NOT] BETWEEN`, `[NOT] IN (list \| subquery)`, `[NOT] LIKE` (`%`, `_`), `[NOT] EXISTS`, scalar subqueries |
 | Expressions | `+ - * / %`, unary `-`, `CASE WHEN ... THEN ... ELSE ... END`, `CASE expr WHEN ...` |
 | Aggregates | `COUNT(*)`, `COUNT(expr)`, `SUM`, `AVG`, `MIN`, `MAX`, `DISTINCT` inside aggregates |
@@ -119,6 +121,23 @@ Sort  keys=[salary DESC]  [est rows=1]
 
 Types are checked strictly: no implicit string↔number coercion, `REAL` does not
 silently accept integers, integers are 64-bit signed, `NULL` comparisons yield `NULL`.
+
+Common table expressions and `INSERT ... SELECT`:
+
+```console
+quarry> WITH rich AS (SELECT name, salary FROM emp WHERE salary > 100), payroll AS (SELECT SUM(salary) AS total FROM rich) SELECT r.name, p.total FROM rich r CROSS JOIN payroll p ORDER BY r.name;
+name   total
+-----  -----
+alice  250
+carol  250
+(2 rows)
+
+quarry> INSERT INTO emp (id, name, dept_id, salary) SELECT id + 100, name, dept_id, salary FROM emp;
+INSERT 3 rows
+```
+
+Each `WITH` query is bound before the next one, so a later query may read an earlier one;
+a `WITH` query name hides a table of the same name.
 
 ## Storage engine
 
@@ -210,8 +229,13 @@ This is an educational engine, not a production database. Known simplifications:
 
 - Single-process, single-writer; no MVCC, locking or isolation levels beyond
   serialized transactions.
-- No `ALTER TABLE`, `DROP INDEX`, views, triggers, foreign keys, `RIGHT`/`FULL JOIN`,
-  `USING`, or common table expressions.
+- No `ALTER TABLE`, `DROP INDEX`, views, triggers, foreign keys, `RIGHT`/`FULL JOIN` or
+  `USING`.
+- `WITH` is not recursive (`WITH RECURSIVE` is rejected) and a `WITH` query cannot declare
+  a column list (`WITH c (a, b) AS ...`); alias the columns in its `SELECT` instead. A
+  `WITH` clause is only accepted at the start of a statement, not inside a subquery.
+- `INSERT INTO ... SELECT` materialises the whole source before inserting, so a query that
+  reads the target table sees its pre-insert contents.
 - `PRIMARY KEY` and `UNIQUE` are only allowed on `INT` columns; uniqueness is enforced
   through the index and `NULL`s are not considered duplicates.
 - `TEXT` values are limited to 65,535 bytes; the JSON catalog must fit in a single page
@@ -227,9 +251,9 @@ This is an educational engine, not a production database. Known simplifications:
 $ python -m unittest discover -s tests -v
 ```
 
-273 tests cover the lexer, parser, value encoding, storage primitives (pager, heap,
-B+ tree, WAL recovery), DDL/DML, query semantics, expressions, optimizer rules,
-transactions and the CLI/REPL.
+305 tests cover the lexer, parser, value encoding, storage primitives (pager, heap,
+B+ tree, WAL recovery), DDL/DML, query semantics, common table expressions, expressions,
+optimizer rules, transactions and the CLI/REPL.
 
 ```
 quarry/

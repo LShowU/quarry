@@ -97,6 +97,21 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(len(stmt.rows), 2)
         self.assertEqual(stmt.rows[1][1].value, "y")
 
+    def test_insert_select(self):
+        stmt = parse_sql("INSERT INTO t (a, b) SELECT x, y FROM u WHERE z > 1")
+        self.assertEqual(stmt.columns, ["a", "b"])
+        self.assertIsNone(stmt.rows)
+        self.assertIsInstance(stmt.query, ast.Select)
+        stmt = parse_sql("INSERT INTO t SELECT * FROM u ORDER BY 1 LIMIT 2")
+        self.assertIsNone(stmt.columns)
+        self.assertEqual(stmt.query.limit.value, 2)
+
+    def test_insert_select_requires_a_query(self):
+        with self.assertRaises(ParseError):
+            parse_sql("INSERT INTO t SELECT")
+        with self.assertRaises(ParseError):
+            parse_sql("INSERT INTO t (a) VALUES SELECT 1")
+
     def test_update_and_delete(self):
         upd = parse_sql("UPDATE t SET a = a + 1, b = 'z' WHERE id = 3")
         self.assertEqual([c for c, _ in upd.assignments], ["a", "b"])

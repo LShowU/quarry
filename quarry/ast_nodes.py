@@ -155,6 +155,22 @@ class Union:
     offset: object | None = None
 
 
+@dataclass
+class Cte:
+    """One named subquery of a ``WITH`` clause."""
+
+    name: str
+    select: object
+
+
+@dataclass
+class With:
+    """``WITH name AS (query) [, ...] <query>``."""
+
+    ctes: list[Cte]
+    query: object
+
+
 # --------------------------------------------------------------------- statements
 @dataclass
 class ColumnDef:
@@ -191,7 +207,8 @@ class CreateIndex:
 class Insert:
     table: str
     columns: list[str] | None
-    rows: list[list[object]]
+    rows: list[list[object]] | None = None
+    query: object | None = None  # ``INSERT INTO t SELECT ...``
 
 
 @dataclass

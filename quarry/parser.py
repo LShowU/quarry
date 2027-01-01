@@ -7,7 +7,7 @@ from .errors import ParseError
 from .lexer import Token, tokenize
 
 _COMPARISONS = {"=", "!=", "<>", "<", "<=", ">", ">="}
-_STATEMENT_STARTS = {"SELECT", "CREATE", "DROP", "INSERT", "UPDATE", "DELETE", "BEGIN", "COMMIT", "ROLLBACK", "EXPLAIN"}
+_STATEMENT_STARTS = {"SELECT", "CREATE", "DROP", "INSERT", "UPDATE", "DELETE", "BEGIN", "COMMIT", "ROLLBACK", "EXPLAIN", "WITH"}
 _TYPE_WORDS = {"INT", "INTEGER", "BIGINT", "SMALLINT", "REAL", "FLOAT", "DOUBLE", "NUMERIC", "TEXT", "VARCHAR", "CHAR", "STRING", "BOOL", "BOOLEAN"}
 
 
@@ -88,6 +88,8 @@ class Parser:
             return ast.Explain(inner, analyze)
         if self.at_kw("SELECT"):
             return self.parse_query()
+        if self.accept_kw("WITH"):
+            return self.parse_with()
         if self.accept_kw("CREATE"):
             return self.parse_create()
         if self.accept_kw("DROP"):
@@ -193,6 +195,8 @@ class Parser:
             while self.accept_op(","):
                 columns.append(self.expect_ident("column name"))
             self.expect_op(")")
+        if self.at_kw("SELECT"):
+            return ast.Insert(table, columns, None, self.parse_query())
         self.expect_kw("VALUES")
         rows: list[list[object]] = []
         while True:
@@ -368,6 +372,30 @@ class Parser:
         elif self.peek().kind == "ident":
             alias = self.advance().value
         return ast.TableRef(name, alias)
+
+    # ------------------------------------------------------------------ WITH
+    def parse_with(self) -> ast.With:
+        """Parse ``WITH name AS (query) [, name AS (query)]* <query>``."""
+        if self.soft_word("RECURSIVE") and not self._next_is_as():
+            self.fail("WITH RECURSIVE is not supported", self.peek())
+        ctes: list[ast.Cte] = []
+        while True:
+            name = self.expect_ident("query name")
+            if self.at_op("("):
+                self.fail("a column list on a WITH query is not supported; alias the columns in its SELECT instead")
+            self.expect_kw("AS")
+            self.expect_op("(")
+            select = self.parse_query()
+            self.expect_op(")")
+            ctes.append(ast.Cte(name, select))
+            if not self.accept_op(","):
+                break
+        return ast.With(ctes, self.parse_query())
+
+    def _next_is_as(self) -> bool:
+        """True when the token after the current one is ``AS``."""
+        tok = self.peek(1)
+        return tok.kind == "keyword" and tok.value == "AS"
 
     # -------------------------------------------------------------- expressions
     def parse_expr(self) -> object:
